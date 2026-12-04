@@ -34,6 +34,21 @@ namespace {
 constexpr double kControlsHideMs = 4000;
 constexpr const char *kCat = "csweb";
 
+// Scale the video without distorting it. Fit keeps the complete picture visible;
+// fill enlarges the picture past the screen edges so the backend crops the excess.
+wnk::Rect scaled_video_area(int video_width, int video_height, bool fit) {
+    constexpr float screen_width = 1920.0f;
+    constexpr float screen_height = 1080.0f;
+    if (video_width <= 0 || video_height <= 0) return {0, 0, screen_width, screen_height};
+
+    const float scale_x = screen_width / static_cast<float>(video_width);
+    const float scale_y = screen_height / static_cast<float>(video_height);
+    const float scale = fit ? std::min(scale_x, scale_y) : std::max(scale_x, scale_y);
+    const float width = static_cast<float>(video_width) * scale;
+    const float height = static_cast<float>(video_height) * scale;
+    return {(screen_width - width) * 0.5f, (screen_height - height) * 0.5f, width, height};
+}
+
 std::string clock_text(int64_t us) {
     if (us == kNoTime || us < 0) return "--:--";
     const long long s = us / 1000000;
@@ -65,6 +80,7 @@ std::string track_name(const TrackInfo &t) {
 
 PlayerScreen::PlayerScreen(app::Services &s, app::PlayTarget target)
     : Screen(target.title), s_(s), target_(std::move(target)) {
+    fit_to_screen_ = s_.settings->get_bool(settings::kFitToScreen, true);
     name = "player";
     subs_view_ = &add<SubtitleView>();
     subs_view_->set_width(Dim::fill()).set_height(Dim::fill());
@@ -134,6 +150,16 @@ PlayerScreen::PlayerScreen(app::Services &s, app::PlayTarget target)
         .name = "player.subtitles";
     buttons.add<PillButton>("Audio", "audio", PillButton::Style::Glass, [this](Ui &ui) { open_audio(ui); }, 64).name =
         "player.audio";
+    fit_ = &buttons.add<PillButton>(fit_to_screen_ ? "Fit screen" : "Fill screen", "aspect", PillButton::Style::Glass,
+                                    [this](Ui &) {
+                                        fit_to_screen_ = !fit_to_screen_;
+                                        s_.settings->set(settings::kFitToScreen, fit_to_screen_);
+                                        fit_->set_text(fit_to_screen_ ? "Fit screen" : "Fill screen");
+                                        fit_->accessible_label = fit_to_screen_ ? "Video scaling: fit screen" : "Video scaling: fill screen";
+                                        update_video_area();
+                                    }, 64);
+    fit_->name = "player.fit_screen";
+    fit_->accessible_label = fit_to_screen_ ? "Video scaling: fit screen" : "Video scaling: fill screen";
     next_ = &buttons.add<PillButton>("Next episode", "skip", PillButton::Style::Glass, [this](Ui &ui) { play_next(ui); }, 64);
     next_->name = "player.next";
     next_->set_visible(!target_.queue.empty());
@@ -425,7 +451,15 @@ void PlayerScreen::open_link(Ui &ui, const runtime::Link &link, const std::strin
         if (to == PlayState::Ready) {
             if (playback_start_ms_ == 0 && this->ui()) playback_start_ms_ = this->ui()->now_ms();
             if (current_ < links_.size()) populate_quality_badges(links_[current_], &snap);
-            controller_->set_video_area({0, 0, 1920, 1080});
+            video_width_ = snap.format.video ? snap.format.video->width : 0;
+            video_height_ = snap.format.video ? snap.format.video->height : 0;
+            if (video_width_ <= 0 || video_height_ <= 0) {
+                if (const auto *video = snap.info.best(TrackType::Video)) {
+                    video_width_ = video->width;
+                    video_height_ = video->height;
+                }
+            }
+            update_video_area();
             // GeneratorPlayer.getPos: continue where the viewer stopped (not past 95 %).
             if (!resumed_) {
                 resumed_ = true;
@@ -587,6 +621,11 @@ void PlayerScreen::populate_quality_badges(const runtime::Link &link, const wnk:
     const bool has_any = !info.resolution.empty() || info.dolby_vision || info.hdr || info.dolby_atmos;
     if (starter_hud_) starter_hud_->set_visible(has_any);
     if (bar_badge_row_) bar_badge_row_->set_visible(has_any);
+}
+
+void PlayerScreen::update_video_area() {
+    if (!controller_) return;
+    controller_->set_video_area(scaled_video_area(video_width_, video_height_, fit_to_screen_));
 }
 
 void PlayerScreen::show_controls() {
