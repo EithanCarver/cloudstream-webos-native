@@ -267,6 +267,12 @@ std::string PluginStore::materialize(const InstalledPlugin &p, const std::string
             if (error) *error = std::string("read plugin: ") + wnk::storage::status_name(st);
             return {};
         }
+        // Verify the legacy DB8 copy before migration so a corrupt source is never
+        // promoted to the durable file store or deleted.
+        if (core::Sha256::hex(bytes) != p.sha256) {
+            if (error) *error = "stored plugin does not match its recorded hash";
+            return {};
+        }
         // One-time migration for plugins installed by older builds. The DB8 copy is
         // removed only after the durable file has been written successfully.
         if (!file_path.empty()) {
