@@ -74,6 +74,13 @@ bool write_plugin_file(const std::string &path, const std::string &bytes, std::s
         ::unlink(tmp.c_str());
         return false;
     }
+    const size_t slash = path.find_last_of('/');
+    const std::string parent = slash == std::string::npos ? "." : path.substr(0, slash);
+    const int dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd >= 0) {
+        ::fsync(dir_fd);
+        ::close(dir_fd);
+    }
     return true;
 }
 
