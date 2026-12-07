@@ -26,6 +26,88 @@ constexpr const char *kLoadHintsKey = "csweb.loadhints.v1";
 
 std::string blob_name(const std::string &id) { return "plugin-" + id; }
 
+// On webOS, keep large plugin archives in the package's persistent .wnk-state directory.
+// DB8 remains the small metadata store; one DB8 record per 32 KiB chunk does not scale well
+// for a large plugin collection. The host test backend keeps using BlobStore.
+std::string plugin_file_dir() {
+    const std::string app_dir = wnk::storage::installed_app_dir();
+    return app_dir.empty() ? std::string() : app_dir + "/.wnk-state/plugin-blobs";
+}
+
+bool ensure_plugin_file_dir(const std::string &dir) {
+    if (dir.empty()) return false;
+    const std::string state = dir.substr(0, dir.find_last_of('/'));
+    if (::mkdir(state.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    if (::mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    struct stat st{};
+    return ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+bool write_plugin_file(const std::string &path, const std::string &bytes, std::string *error) {
+    const std::string tmp = path + ".tmp";
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        if (error) *error = std::string("open plugin file: ") + std::strerror(errno);
+        return false;
+    }
+    size_t off = 0;
+    while (off < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.data() + off, bytes.size() - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (error) *error = std::string("write plugin file: ") + std::strerror(errno);
+            ::close(fd);
+            ::unlink(tmp.c_str());
+            return false;
+        }
+        off += static_cast<size_t>(n);
+    }
+    if (::fsync(fd) != 0) {
+        if (error) *error = std::string("sync plugin file: ") + std::strerror(errno);
+        ::close(fd);
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    ::close(fd);
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        if (error) *error = std::string("replace plugin file: ") + std::strerror(errno);
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+bool read_plugin_file(const std::string &path, std::string *bytes, std::string *error) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        if (error) *error = std::string("open stored plugin: ") + std::strerror(errno);
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<uint64_t>(st.st_size) > (32u << 20)) {
+        if (error) *error = "stored plugin file has an invalid size or type";
+        ::close(fd);
+        return false;
+    }
+    bytes->clear();
+    bytes->reserve(static_cast<size_t>(st.st_size));
+    char buf[16384];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            if (error) *error = std::string("read stored plugin: ") + std::strerror(errno);
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        bytes->append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return true;
+}
+
 json to_json(const InstalledPlugin &p) {
     return {{"id", p.id}, {"internalName", p.internal_name}, {"name", p.name}, {"repositoryUrl", p.repository_url},
             {"url", p.url}, {"version", p.version}, {"sha256", p.sha256}, {"size", p.size}, {"tvTypes", p.tv_types},
@@ -124,17 +206,19 @@ bool PluginStore::install(const InstalledPlugin &record, const std::string &byte
         if (error) *error = "hash does not match the bytes";
         return false;
     }
-    const Status st = blobs_.put(blob_name(record.id), bytes);
-    if (st != Status::Ok) {
-        if (error) {
-            const auto current = installed();
-            *error = std::string("store plugin: ") + wnk::storage::status_name(st) +
-                     " (DB8 blob write; plugin " + record.id +
-                     ", " + std::to_string(bytes.size()) + " bytes, " +
-                     std::to_string(current.size()) +
-                     " already installed). Check TV app storage/DB8 availability; existing plugins were not removed.";
+    const std::string file_dir = plugin_file_dir();
+    if (!file_dir.empty()) {
+        if (!ensure_plugin_file_dir(file_dir) ||
+            !write_plugin_file(file_dir + "/" + record.id + ".cs3", bytes, error)) {
+            if (error && error->empty()) *error = "could not prepare persistent plugin directory";
+            return false;
         }
-        return false;
+    } else {
+        const Status st = blobs_.put(blob_name(record.id), bytes);
+        if (st != Status::Ok) {
+            if (error) *error = std::string("store plugin: ") + wnk::storage::status_name(st);
+            return false;
+        }
     }
     auto list = installed();
     bool replaced = false;
@@ -153,7 +237,9 @@ bool PluginStore::remove(const std::string &id, std::string *error) {
     std::vector<InstalledPlugin> keep;
     for (auto &p : list) if (p.id != id) keep.push_back(std::move(p));
     if (!save_index(keep, error)) return false;
-    blobs_.remove(blob_name(id));  // a leftover blob is harmless and replaced on reinstall
+    const std::string file_dir = plugin_file_dir();
+    if (!file_dir.empty()) ::unlink((file_dir + "/" + id + ".cs3").c_str());
+    blobs_.remove(blob_name(id));  // also removes any pre-migration DB8 copy
     return true;
 }
 
@@ -169,11 +255,29 @@ std::string PluginStore::materialize(const InstalledPlugin &p, const std::string
         return {};
     }
     std::string bytes;
-    const Status st = blobs_.get(blob_name(p.id), &bytes);
-    if (st != Status::Ok) {
-        if (error) *error = std::string("read plugin: ") + wnk::storage::status_name(st);
-        return {};
+    const std::string file_dir = plugin_file_dir();
+    const std::string file_path = file_dir.empty() ? std::string() : file_dir + "/" + p.id + ".cs3";
+    bool have_file = false;
+    if (!file_path.empty() && ::access(file_path.c_str(), F_OK) == 0) {
+        have_file = read_plugin_file(file_path, &bytes, error);
+        if (!have_file) return {};
+    } else {
+        const Status st = blobs_.get(blob_name(p.id), &bytes);
+        if (st != Status::Ok) {
+            if (error) *error = std::string("read plugin: ") + wnk::storage::status_name(st);
+            return {};
+        }
+        // One-time migration for plugins installed by older builds. The DB8 copy is
+        // removed only after the durable file has been written successfully.
+        if (!file_path.empty()) {
+            if (!ensure_plugin_file_dir(file_dir) || !write_plugin_file(file_path, bytes, error)) {
+                if (error && error->empty()) *error = "could not migrate plugin to persistent file storage";
+                return {};
+            }
+            blobs_.remove(blob_name(p.id));
+        }
     }
+    (void)have_file;
     if (core::Sha256::hex(bytes) != p.sha256) {
         if (error) *error = "stored plugin does not match its recorded hash";
         return {};
