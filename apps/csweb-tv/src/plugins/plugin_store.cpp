@@ -126,7 +126,14 @@ bool PluginStore::install(const InstalledPlugin &record, const std::string &byte
     }
     const Status st = blobs_.put(blob_name(record.id), bytes);
     if (st != Status::Ok) {
-        if (error) *error = std::string("store plugin: ") + wnk::storage::status_name(st);
+        if (error) {
+            const auto current = installed();
+            *error = std::string("store plugin: ") + wnk::storage::status_name(st) +
+                     " (DB8 blob write; plugin " + record.id +
+                     ", " + std::to_string(bytes.size()) + " bytes, " +
+                     std::to_string(current.size()) +
+                     " already installed). Check TV app storage/DB8 availability; existing plugins were not removed.";
+        }
         return false;
     }
     auto list = installed();
