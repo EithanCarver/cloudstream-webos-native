@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Durable record of repositories and installed plugins. The Developer Mode TV has no durable writable
-// filesystem, so a plugin's bytes live in the key/value store (DB8, as chunked blobs) and are written
-// out to tmpfs for the runtime at each start, after their SHA-256 is checked against the hash recorded
-// at install. Mirrors CloudStream's REPOSITORIES_KEY and PLUGINS_KEY (PluginData: internalName, url,
-// version, file) plus the hash and size this app keeps.
+// Durable record of repositories and installed plugins. On webOS, plugin archives live as
+// individual files in the package's persistent .wnk-state directory; small metadata stays in DB8.
+// Older DB8-stored archives are migrated to files on first load. The runtime receives a verified
+// temporary copy at each start, after SHA-256 is checked against the hash recorded at install.
+// Host tests continue to exercise the chunked BlobStore backend.
 //
 // Every method blocks (DB8 round trips on the TV): call from a worker, never from draw or a handler.
 #pragma once
